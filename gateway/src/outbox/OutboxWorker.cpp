@@ -602,45 +602,59 @@ void OutboxWorker::run(std::promise<bool> ready)
         mqtt, on_message
     );
 
+
     int mqtt_rc = mosquitto_connect(
         mqtt, "127.0.0.1", kBrokerPort, 10
     );
 
-    auto deadline =
-        std::chrono::steady_clock::now()
-        + std::chrono::seconds(3);
+    if (mqtt_rc == MOSQ_ERR_SUCCESS) {
+        auto deadline =
+            std::chrono::steady_clock::now()
+            + std::chrono::seconds(3);
 
-    while (mqtt_rc == MOSQ_ERR_SUCCESS &&
-           !mqtt_state.ack_subscribed &&
-           std::chrono::steady_clock::now()
-               < deadline) {
+        while (!mqtt_state.ack_subscribed &&
+               mqtt_rc == MOSQ_ERR_SUCCESS &&
+               std::chrono::steady_clock::now()
+                   < deadline) {
 
-        mqtt_rc = mosquitto_loop(mqtt, 100, 1);
+            mqtt_rc = mosquitto_loop(mqtt, 100, 1);
+        }
+
+        if (!mqtt_state.ack_subscribed) {
+            std::cerr
+                << "[OutboxWorker] 首次ACK订阅失败\n";
+
+            mosquitto_destroy(mqtt);
+            mosquitto_lib_cleanup();
+            release_db();
+            ready.set_value(false);
+            return;
+        }
+
+        std::cout
+            << "[OutboxWorker] ACK主题订阅成功\n";
+
+    } else {
+        // 首次连接失败不是致命错误：
+        // 后面的网络循环会进行退避重连
+        std::cout
+            << "[OutboxWorker] 首次连接失败，"
+               "后台等待恢复："
+            << mosquitto_strerror(mqtt_rc) << '\n';
     }
 
-    if (!mqtt_state.ack_subscribed) {
-        std::cerr
-            << "[OutboxWorker] ACK订阅未成功\n";
-
-        mosquitto_destroy(mqtt);
-        mosquitto_lib_cleanup();
-
-        release_db();
-        ready.set_value(false);
-        return;
-    }
-
-    std::cout
-        << "[OutboxWorker] ACK主题订阅成功\n";
-
+    // 表示后台工作线程初始化成功，
+    // 不代表MQTT已经在线
     ready.set_value(true);
 
-    // 本次实验：每次线程启动，仅发送一条
-    if (!publish_one_pending(db, mqtt, mqtt_state)) {
-        std::cerr
-            << "[OutboxWorker] 本次发布尝试失败\n";
+    // 在线才允许首次发布
+    if (mqtt_state.ack_subscribed) {
+        if (!publish_one_pending(
+                db, mqtt, mqtt_state)) {
+            std::cerr
+                << "[OutboxWorker] 首次发布失败\n";
+        }
     }
-
 
     int previous_count = -1;
     auto next_scan = std::chrono::steady_clock::now();
