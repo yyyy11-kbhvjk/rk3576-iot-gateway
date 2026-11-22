@@ -1,4 +1,5 @@
 #include "OutboxWorker.h"
+#include "../mqtt/MosquittoRuntime.h"
 
 #include <algorithm>
 #include <chrono>
@@ -556,7 +557,7 @@ void OutboxWorker::run(std::promise<bool> ready)
         sqlite3_close(db);
     };
 
-    if (mosquitto_lib_init() != MOSQ_ERR_SUCCESS) {
+    if (!MosquittoRuntime::acquire()) {
         std::cerr
             << "[OutboxWorker] MQTT库初始化失败\n";
         release_db();
@@ -576,7 +577,7 @@ void OutboxWorker::run(std::promise<bool> ready)
     if (!mqtt) {
         std::cerr
             << "[OutboxWorker] MQTT客户端创建失败\n";
-        mosquitto_lib_cleanup();
+        MosquittoRuntime::release();
         release_db();
         ready.set_value(false);
         return;
@@ -625,7 +626,7 @@ void OutboxWorker::run(std::promise<bool> ready)
                 << "[OutboxWorker] 首次ACK订阅失败\n";
 
             mosquitto_destroy(mqtt);
-            mosquitto_lib_cleanup();
+            MosquittoRuntime::release();
             release_db();
             ready.set_value(false);
             return;
@@ -873,7 +874,7 @@ void OutboxWorker::run(std::promise<bool> ready)
 
     mosquitto_disconnect(mqtt);
     mosquitto_destroy(mqtt);
-    mosquitto_lib_cleanup();
+    MosquittoRuntime::release();
 
     sqlite3_finalize(task_stmt);
     sqlite3_finalize(stmt);

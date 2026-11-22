@@ -1,4 +1,5 @@
 #include "MqttClient.h"
+#include "MosquittoRuntime.h"
 
 #include <chrono>
 #include <iostream>
@@ -45,9 +46,7 @@ bool MqttClient::start(MessageHandler handler)
         return false;
     }
 
-    int rc = mosquitto_lib_init();
-
-    if (rc != MOSQ_ERR_SUCCESS) {
+    if (!MosquittoRuntime::acquire()) {
         std::cerr << "Mosquitto初始化失败\n";
         return false;
     }
@@ -73,7 +72,7 @@ bool MqttClient::start(MessageHandler handler)
         mosq_, onMessage
     );
 
-    rc = mosquitto_connect(
+    int rc = mosquitto_connect(
         mosq_, host_.c_str(), port_, 60
     );
 
@@ -239,7 +238,7 @@ void MqttClient::stop()
     }
 
     if (library_initialized_) {
-        mosquitto_lib_cleanup();
+        MosquittoRuntime::release();
         library_initialized_ = false;
     }
 

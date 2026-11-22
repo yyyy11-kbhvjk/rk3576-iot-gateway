@@ -18,6 +18,7 @@
 #include "common/ThreadSafeQueue.h"
 #include "database/Database.h"
 #include "mqtt/MqttClient.h"
+#include "outbox/OutboxWorker.h"
 
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -453,6 +454,23 @@ int main()
         return 1;
     }
 
+
+    // 启动可靠转发线程，使用独立SQLite和MQTT连接
+    OutboxWorker outbox_worker(db_path);
+
+    if (!outbox_worker.start()) {
+        std::cerr
+            << "[主线程] OutboxWorker初始化失败\n";
+
+        mqtt.stop();
+        queue.close();
+        db_worker.join();
+        return 1;
+    }
+
+    std::cout
+        << "[主线程] OutboxWorker已启动\n";
+
     std::cout
         << "RK3576工业网关启动"
         << "：幂等批量事务模式\n"
@@ -484,6 +502,13 @@ int main()
     queue.close();
 
     db_worker.join();
+
+    // 数据库最后一批事务完成后再停止可靠转发线程。
+    // 未确认任务仍保存在SQLite，下次启动恢复。
+    outbox_worker.stop();
+
+    std::cout
+        << "[主线程] OutboxWorker已停止\n";
 
     if (database_error.load() || enqueue_error) {
         exit_code = 1;

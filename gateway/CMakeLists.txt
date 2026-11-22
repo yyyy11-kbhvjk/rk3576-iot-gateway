@@ -21,6 +21,7 @@ add_executable(gateway
     src/main.cpp
     src/database/Database.cpp
     src/mqtt/MqttClient.cpp
+    src/outbox/OutboxWorker.cpp
 )
 
 target_link_libraries(gateway
