@@ -1,5 +1,6 @@
 #include "OutboxWorker.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <utility>
@@ -11,11 +12,26 @@
 
 namespace {
 
+#ifdef OUTBOX_RETRY_LAB
+constexpr const char* kTelemetryTopic =
+    "rk3576/upstream/telemetry/retry-lab";
+constexpr const char* kAckTopic =
+    "rk3576/upstream/ack/retry-lab";
+#else
+constexpr const char* kTelemetryTopic =
+    "rk3576/upstream/telemetry";
+constexpr const char* kAckTopic =
+    "rk3576/upstream/ack";
+#endif
+
+
 struct MqttProbeState {
     bool ack_subscribed = false;
     sqlite3* db = nullptr;
     std::string expected_event_id;
     bool ack_received = false;
+    int retry_count = 0;
+    std::chrono::steady_clock::time_point next_retry_at{};
 };
 
 void on_connect(
@@ -34,7 +50,7 @@ void on_connect(
     int sub_rc = mosquitto_subscribe(
         client,
         nullptr,
-        "rk3576/upstream/ack",
+        kAckTopic,
         1
     );
 
@@ -124,7 +140,7 @@ void on_message(
     }
 
     if (std::string(message->topic) !=
-        "rk3576/upstream/ack") {
+        kAckTopic) {
         return;
     }
 
@@ -170,6 +186,7 @@ void on_message(
 
             state->ack_received = true;
             state->expected_event_id.clear();
+            state->retry_count = 0;
 
             std::cout
                 << "[OutboxWorker] 已更新为ACKED："
@@ -199,12 +216,14 @@ void on_publish(
 bool publish_one_pending(
     sqlite3* db,
     mosquitto* client,
-    MqttProbeState& state)
+    MqttProbeState& state,
+    const std::string& required_id = {})
 {
     const char* select_sql =
         "SELECT id, event_id, payload "
         "FROM outbox "
         "WHERE status='PENDING' "
+        "AND (?1='' OR event_id=?1) "
         "ORDER BY id LIMIT 1;";
 
     sqlite3_stmt* stmt = nullptr;
@@ -218,12 +237,28 @@ bool publish_one_pending(
         return false;
     }
 
+    rc = sqlite3_bind_text(
+        stmt, 1, required_id.c_str(),
+        -1, SQLITE_TRANSIENT
+    );
+
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
     rc = sqlite3_step(stmt);
 
     if (rc == SQLITE_DONE) {
         sqlite3_finalize(stmt);
-        std::cout
-            << "[OutboxWorker] 没有待发送任务\n";
+        if (!required_id.empty()) {
+            state.expected_event_id.clear();
+            state.retry_count = 0;
+            state.ack_received = true;
+        } else {
+            std::cout
+                << "[OutboxWorker] 没有待发送任务\n";
+        }
         return true;
     }
 
@@ -295,10 +330,21 @@ bool publish_one_pending(
 
     // 使用独立实验主题，暂不触发正式上游服务
     constexpr const char* topic =
-        "rk3576/upstream/telemetry";
+        kTelemetryTopic;
 
     // 仅处理本次实际发送任务的业务ACK
     state.expected_event_id = event_id;
+
+    int exponent = std::min(state.retry_count, 4);
+    int seconds = std::min(30, 3 * (1 << exponent));
+
+    state.next_retry_at =
+        std::chrono::steady_clock::now()
+        + std::chrono::seconds(seconds);
+
+    std::cout
+        << "[OutboxWorker] ACK等待期限："
+        << seconds << "秒\n";
 
     int mid = -1;
 
@@ -662,6 +708,32 @@ void OutboxWorker::run(std::promise<bool> ready)
             break;
         }
 
+
+        // ACK超时后重发同一条任务
+        if (!mqtt_state.expected_event_id.empty() &&
+            std::chrono::steady_clock::now()
+                >= mqtt_state.next_retry_at) {
+
+            std::string retry_id =
+                mqtt_state.expected_event_id;
+
+            ++mqtt_state.retry_count;
+
+            mqtt_state.next_retry_at =
+                std::chrono::steady_clock::now()
+                + std::chrono::seconds(3);
+
+            std::cout
+                << "[OutboxWorker] ACK超时，第"
+                << mqtt_state.retry_count
+                << "次重试：" << retry_id << '\n';
+
+            if (!publish_one_pending(
+                    db, mqtt, mqtt_state, retry_id)) {
+                std::cerr
+                    << "[OutboxWorker] 重试发布失败\n";
+            }
+        }
 
         // 收到业务ACK后，由工作线程发送下一条任务
         if (mqtt_state.ack_received) {
