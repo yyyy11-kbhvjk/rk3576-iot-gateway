@@ -6,19 +6,30 @@
 struct sqlite3;
 struct sqlite3_stmt;
 
-// 一条工业设备采集记录
 struct Telemetry {
     std::int64_t source_ts_ms;
     std::string device;
     std::string group_name;
+
     double temp_c;
     double humidity_pct;
+
     int switch_state;
     int device_counter;
+
+    // 消息唯一标识：旧格式可以为空
+    std::string msg_id{};
 };
 
 class Database {
 public:
+    enum class InsertResult {
+        Inserted,
+        Duplicate,
+        Conflict,
+        Error
+    };
+
     Database() = default;
     ~Database();
 
@@ -26,9 +37,17 @@ public:
     Database& operator=(const Database&) = delete;
 
     bool open(const std::string& path);
+
+    // 保留原接口，兼容现有 main.cpp
     bool insert(const Telemetry& data);
 
-    // 新增：批量事务接口
+    // 新接口：区分新增、重复、内容冲突和错误
+    InsertResult insertIdempotent(const Telemetry& data);
+
+    // 要求调用方已经开启事务
+    // 首次采集写入成功后，同事务创建Outbox任务
+    InsertResult insertWithOutbox(const Telemetry& data);
+
     bool beginTransaction();
     bool commitTransaction();
     bool rollbackTransaction();
@@ -37,8 +56,10 @@ public:
 
 private:
     sqlite3* db_ = nullptr;
-    sqlite3_stmt* insert_stmt_ = nullptr;
 
-    // 记录当前是否存在尚未结束的批量事务
+    sqlite3_stmt* insert_stmt_ = nullptr;
+    sqlite3_stmt* lookup_stmt_ = nullptr;
+    sqlite3_stmt* outbox_stmt_ = nullptr;
+
     bool in_transaction_ = false;
 };
