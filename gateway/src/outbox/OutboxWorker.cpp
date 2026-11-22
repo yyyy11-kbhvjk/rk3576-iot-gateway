@@ -563,69 +563,91 @@ void OutboxWorker::run(std::promise<bool> ready)
 
 
     int previous_count = -1;
+    auto next_scan = std::chrono::steady_clock::now();
 
     while (true) {
-        // 读取待发送任务数量
-        rc = sqlite3_step(stmt);
+        auto now = std::chrono::steady_clock::now();
 
-        if (rc == SQLITE_ROW) {
-            int count = sqlite3_column_int(stmt, 0);
+        if (now >= next_scan) {
+            next_scan = now + std::chrono::seconds(1);
+            // 读取待发送任务数量
+            rc = sqlite3_step(stmt);
 
-            // 只在数量变化时打印，避免刷屏
-            if (count != previous_count) {
-                std::cout
-                    << "[OutboxWorker] PENDING任务："
-                    << count << '\n';
+            if (rc == SQLITE_ROW) {
+                int count = sqlite3_column_int(stmt, 0);
+
+                // 只在数量变化时打印，避免刷屏
+                if (count != previous_count) {
+                    std::cout
+                        << "[OutboxWorker] PENDING任务："
+                        << count << '\n';
 
 
-                previous_count = count;
+                    previous_count = count;
 
-                if (count > 0) {
-                    int task_rc = sqlite3_step(task_stmt);
+                    if (count > 0) {
+                        int task_rc = sqlite3_step(task_stmt);
 
-                    if (task_rc == SQLITE_ROW) {
-                        auto task_id =
-                            sqlite3_column_int64(task_stmt, 0);
+                        if (task_rc == SQLITE_ROW) {
+                            auto task_id =
+                                sqlite3_column_int64(task_stmt, 0);
 
-                        const auto* event_text =
-                            sqlite3_column_text(task_stmt, 1);
+                            const auto* event_text =
+                                sqlite3_column_text(task_stmt, 1);
 
-                        int attempts =
-                            sqlite3_column_int(task_stmt, 2);
+                            int attempts =
+                                sqlite3_column_int(task_stmt, 2);
 
-                        int payload_bytes =
-                            sqlite3_column_int(task_stmt, 3);
+                            int payload_bytes =
+                                sqlite3_column_int(task_stmt, 3);
 
-                        std::cout
-                            << "[OutboxWorker] 最早任务ID："
-                            << task_id
-                            << ", event_id="
-                            << (event_text
-                                ? reinterpret_cast<const char*>(
-                                      event_text)
-                                : "")
-                            << ", attempts="
-                            << attempts
-                            << ", payload字节数="
-                            << payload_bytes
-                            << '\n';
-                    } else if (task_rc != SQLITE_DONE) {
-                        std::cerr
-                            << "[OutboxWorker] 读取任务失败："
-                            << sqlite3_errmsg(db) << '\n';
+                            std::cout
+                                << "[OutboxWorker] 最早任务ID："
+                                << task_id
+                                << ", event_id="
+                                << (event_text
+                                    ? reinterpret_cast<const char*>(
+                                          event_text)
+                                    : "")
+                                << ", attempts="
+                                << attempts
+                                << ", payload字节数="
+                                << payload_bytes
+                                << '\n';
+                        } else if (task_rc != SQLITE_DONE) {
+                            std::cerr
+                                << "[OutboxWorker] 读取任务失败："
+                                << sqlite3_errmsg(db) << '\n';
+                        }
+
+                        sqlite3_reset(task_stmt);
                     }
+                }
+            } else {
+                std::cerr
+                    << "[OutboxWorker] 查询失败："
+                    << sqlite3_errmsg(db) << '\n';
+                break;
+            }
 
-                    sqlite3_reset(task_stmt);
+            sqlite3_reset(stmt);
+
+
+            // 空闲时发现新加入的PENDING任务
+            if (previous_count > 0 &&
+                mqtt_state.expected_event_id.empty() &&
+                !mqtt_state.ack_received) {
+
+                std::cout
+                    << "[OutboxWorker] 空闲扫描发现待发送任务\n";
+
+                if (!publish_one_pending(
+                        db, mqtt, mqtt_state)) {
+                    std::cerr
+                        << "[OutboxWorker] 空闲任务发布失败\n";
                 }
             }
-        } else {
-            std::cerr
-                << "[OutboxWorker] 查询失败："
-                << sqlite3_errmsg(db) << '\n';
-            break;
         }
-
-        sqlite3_reset(stmt);
 
         // 驱动MQTT网络循环
         int loop_rc = mosquitto_loop(
