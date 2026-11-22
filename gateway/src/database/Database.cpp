@@ -1,6 +1,9 @@
 #include "Database.h"
 
+#include <array>
+#include <cerrno>
 #include <cstdlib>
+#include <sys/random.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -11,6 +14,68 @@
 #include <nlohmann/json.hpp>
 
 namespace {
+
+// 使用Linux内核随机数生成UUID v4
+bool generate_uuid_v4(std::string& result)
+{
+    std::array<unsigned char, 16> bytes{};
+
+    std::size_t offset = 0;
+
+    while (offset < bytes.size()) {
+        auto n = getrandom(
+            bytes.data() + offset,
+            bytes.size() - offset,
+            0
+        );
+
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            std::cerr
+                << "getrandom读取失败\n";
+            return false;
+        }
+
+        if (n == 0) {
+            std::cerr
+                << "getrandom未返回随机数据\n";
+            return false;
+        }
+
+        offset += static_cast<std::size_t>(n);
+    }
+
+    // UUID version = 4
+    bytes[6] =
+        (bytes[6] & 0x0F) | 0x40;
+
+    // UUID variant = RFC 4122 / RFC 9562
+    bytes[8] =
+        (bytes[8] & 0x3F) | 0x80;
+
+    constexpr char hex[] =
+        "0123456789abcdef";
+
+    char text[36];
+    std::size_t pos = 0;
+
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (i == 4 || i == 6 ||
+            i == 8 || i == 10) {
+            text[pos++] = '-';
+        }
+
+        text[pos++] = hex[bytes[i] >> 4];
+        text[pos++] = hex[bytes[i] & 0x0F];
+    }
+
+    result.assign(text, pos);
+    return true;
+}
+
 
 // 执行 SQL，失败时打印错误
 bool execute_sql(
@@ -563,11 +628,17 @@ Database::insertWithOutbox(const Telemetry& data)
         return InsertResult::Error;
     }
 
-    // 实验阶段使用固定网关前缀和数据库记录ID
-    // 正式多网关部署需要持久且全局唯一的网关标识
-    std::string event_id =
-        "rk3576-gateway-v2:telemetry:"
-        + std::to_string(telemetry_id);
+    // 每条新Outbox事件生成独立的UUID v4
+    // 历史事件ID保持不变
+    std::string event_id;
+
+    if (!generate_uuid_v4(event_id)) {
+        std::cerr
+            << "Outbox event_id生成失败\n";
+
+        // 外层事务负责回滚
+        return InsertResult::Error;
+    }
 
     // 构建要转发到上游的JSON
     std::string payload_text;
