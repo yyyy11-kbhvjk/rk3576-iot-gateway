@@ -12,6 +12,13 @@
 
 namespace {
 
+#ifdef OUTBOX_RECONNECT_LAB
+constexpr int kBrokerPort = 18883;
+#else
+constexpr int kBrokerPort = 1883;
+#endif
+
+
 #ifdef OUTBOX_RETRY_LAB
 constexpr const char* kTelemetryTopic =
     "rk3576/upstream/telemetry/retry-lab";
@@ -33,6 +40,21 @@ struct MqttProbeState {
     int retry_count = 0;
     std::chrono::steady_clock::time_point next_retry_at{};
 };
+
+void on_disconnect(
+    mosquitto*, void* userdata, int rc)
+{
+    auto* state =
+        static_cast<MqttProbeState*>(userdata);
+
+    state->ack_subscribed = false;
+
+    if (rc != 0) {
+        std::cout
+            << "[OutboxWorker] MQTT连接已断开，rc="
+            << rc << '\n';
+    }
+}
 
 void on_connect(
     mosquitto* client, void*, int rc)
@@ -70,6 +92,14 @@ void on_subscribe(
     if (count > 0 && qos &&
         qos[0] != 0x80) {
         state->ack_subscribed = true;
+
+        std::cout
+            << "[OutboxWorker] ACK订阅确认成功（SUBACK）\n";
+
+        if (!state->expected_event_id.empty()) {
+            state->next_retry_at =
+                std::chrono::steady_clock::now();
+        }
     }
 }
 
@@ -556,6 +586,10 @@ void OutboxWorker::run(std::promise<bool> ready)
         mqtt, on_connect
     );
 
+    mosquitto_disconnect_callback_set(
+        mqtt, on_disconnect
+    );
+
     mosquitto_subscribe_callback_set(
         mqtt, on_subscribe
     );
@@ -569,7 +603,7 @@ void OutboxWorker::run(std::promise<bool> ready)
     );
 
     int mqtt_rc = mosquitto_connect(
-        mqtt, "127.0.0.1", 1883, 10
+        mqtt, "127.0.0.1", kBrokerPort, 10
     );
 
     auto deadline =
@@ -681,6 +715,7 @@ void OutboxWorker::run(std::promise<bool> ready)
 
             // 空闲时发现新加入的PENDING任务
             if (previous_count > 0 &&
+                mqtt_state.ack_subscribed &&
                 mqtt_state.expected_event_id.empty() &&
                 !mqtt_state.ack_received) {
 
@@ -702,15 +737,70 @@ void OutboxWorker::run(std::promise<bool> ready)
 
         if (loop_rc != MOSQ_ERR_SUCCESS) {
             std::cerr
-                << "[OutboxWorker] MQTT网络循环失败："
-                << mosquitto_strerror(loop_rc)
-                << '\n';
-            break;
+                << "[OutboxWorker] MQTT网络循环异常："
+                << mosquitto_strerror(loop_rc) << '\n';
+
+            mqtt_state.ack_subscribed = false;
+
+            // 非连接类错误暂不自动重试
+            if (loop_rc != MOSQ_ERR_CONN_LOST &&
+                loop_rc != MOSQ_ERR_NO_CONN &&
+                loop_rc != MOSQ_ERR_ERRNO) {
+                break;
+            }
+
+            bool restored = false;
+            int delay_seconds = 1;
+
+            while (true) {
+                std::cout
+                    << "[OutboxWorker] 等待重连："
+                    << delay_seconds << "秒\n";
+
+                std::unique_lock<std::mutex> lock(mutex_);
+
+                if (cv_.wait_for(
+                        lock,
+                        std::chrono::seconds(delay_seconds),
+                        [this] { return stop_requested_; })) {
+                    break;
+                }
+
+                lock.unlock();
+
+                int reconnect_rc =
+                    mosquitto_reconnect(mqtt);
+
+                if (reconnect_rc == MOSQ_ERR_SUCCESS) {
+                    std::cout
+                        << "[OutboxWorker] 重连请求成功，"
+                        << "等待Broker确认\n";
+
+                    restored = true;
+                    break;
+                }
+
+                std::cerr
+                    << "[OutboxWorker] 重连失败："
+                    << mosquitto_strerror(reconnect_rc)
+                    << '\n';
+
+                delay_seconds =
+                    std::min(delay_seconds * 2, 8);
+            }
+
+            if (!restored) {
+                break;
+            }
+
+            // 返回网络循环，等待CONNACK和SUBACK
+            continue;
         }
 
 
         // ACK超时后重发同一条任务
-        if (!mqtt_state.expected_event_id.empty() &&
+        if (mqtt_state.ack_subscribed &&
+            !mqtt_state.expected_event_id.empty() &&
             std::chrono::steady_clock::now()
                 >= mqtt_state.next_retry_at) {
 
