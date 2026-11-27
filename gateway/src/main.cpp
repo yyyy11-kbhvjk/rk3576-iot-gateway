@@ -177,7 +177,7 @@ int main()
                         result == InsertResult::Conflict) {
 
                         ++id_conflicts;
-                        success = false;
+                        // 业务冲突不视为数据库故障
 
                         std::cerr
                             << "[DB线程] 消息ID内容冲突："
@@ -185,7 +185,7 @@ int main()
                             << ", msg_id=" << item.msg_id
                             << '\n';
 
-                        break;
+                        // 跳过冲突数据，继续处理本批其他消息
 
                     } else {
                         ++db_write_errors;
@@ -371,6 +371,22 @@ int main()
             }
 
             bool is_legacy = msg_id.empty();
+
+            // Neuron没有提供msg_id时，按采集批次生成稳定标识。
+            // 约定：同一设备、采集组、时间戳对应一次采集。
+            if (is_legacy) {
+                const std::string group_name =
+                    data.at("group").get<std::string>();
+
+                const std::int64_t source_ts_ms =
+                    data.at("timestamp").get<std::int64_t>();
+
+                msg_id =
+                    "neuron-ts:v1:" +
+                    std::to_string(group_name.size()) + ":" +
+                    group_name + ":" +
+                    std::to_string(source_ts_ms);
+            }
 
             Telemetry telemetry{
                 data.at("timestamp")
